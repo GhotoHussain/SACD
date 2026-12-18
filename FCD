@@ -1,0 +1,1106 @@
+# ============================================================
+# Preprocess HateXplain + Davidson 
+# - Saves: CSV splits, high-quality PNG (600 dpi) + PDF figures, and DATA_CARD.json
+# ============================================================
+
+import os
+import re
+import json
+import hashlib
+import platform
+import numpy as np
+import pandas as pd
+from datetime import datetime
+from collections import Counter
+from sklearn.model_selection import train_test_split, GroupShuffleSplit
+
+import matplotlib
+import matplotlib.pyplot as plt
+
+# ---------------- Config ----------------
+OUT_BASE = os.path.join("pre-processed_data", "")
+FIG_DIR  = os.path.join(OUT_BASE, "figs")
+PLOT_DPI = 600  # high quality for journals
+SEED     = 42
+
+# Dedup policy (Davidson)
+
+DEDUP_NEAR_DAVIDSON = False       
+NEAR_DUP_SCOPE      = "train_only"  
+NEAR_DUP_THRESH     = 0.98          
+NEAR_DUP_MODE       = "tokens"       
+
+# Global plot style (journal-friendly)
+matplotlib.rcParams.update({
+    "figure.figsize": (9, 6),
+    "font.size": 12,
+    "axes.titlesize": 13,
+    "axes.labelsize": 12,
+    "axes.grid": True,
+    "grid.alpha": 0.25,
+    "axes.spines.top": False,
+    "axes.spines.right": False,
+    "savefig.bbox": "tight"
+})
+
+# -------- Labels ----------
+LABEL_ORDER = ['Hate', 'Offensive', 'Normal']
+
+def enforce_labels(df):
+    df = df[df['Label'].isin(LABEL_ORDER)].copy()
+    df['Label'] = pd.Categorical(df['Label'], categories=LABEL_ORDER, ordered=True)
+    return df
+
+# -------- IO helpers ----------
+def _ensure_dirs():
+    os.makedirs(OUT_BASE, exist_ok=True)
+    os.makedirs(FIG_DIR, exist_ok=True)
+
+def _savefig(base_name):
+    """Save both PNG (high dpi) and PDF (vector). base_name without extension."""
+    png_path = os.path.join(FIG_DIR, f"{base_name}.png")
+    pdf_path = os.path.join(FIG_DIR, f"{base_name}.pdf")
+    plt.tight_layout()
+    plt.savefig(png_path, dpi=PLOT_DPI)
+    plt.savefig(pdf_path)
+    plt.close()
+    print(f"[FIG] Saved {png_path} and {pdf_path}")
+    return png_path, pdf_path
+
+# -------- Plot helpers ----------
+def _plot_bar(series, title, fname):
+    ax = series.reindex(LABEL_ORDER).fillna(0).astype(int).plot(kind='bar')
+    ax.set_title(title)
+    ax.set_xlabel('Label')
+    ax.set_ylabel('Count')
+    _savefig(fname)
+
+def _plot_hist(lengths, title, fname):
+    plt.figure()
+    plt.hist(lengths, bins=50)
+    plt.title(title)
+    plt.xlabel('Tokenized length (space-split)')
+    plt.ylabel('Count')
+    _savefig(fname)
+
+def _plot_aspects(series, title, fname):
+    plt.figure()
+    series.value_counts().plot(kind='bar')
+    plt.title(title)
+    plt.xlabel('Primary Aspect')
+    plt.ylabel('Count')
+    _savefig(fname)
+
+def _add_len_col(df, col='model_text'):
+    return df.assign(token_len=df[col].astype(str).str.split().apply(len))
+
+# -------- Preprocessor (Transformer-friendly) ----------
+class TransformerFriendlyPreprocessor:
+    def __init__(self):
+        self.url_re = re.compile(r'(https?://|www\.)\S+')
+        self.mention_re = re.compile(r'@\w+')
+        self.hashtag_re = re.compile(r'#(\w+)')
+        self.emoji_re = re.compile("[" 
+            u"\U0001F600-\U0001F64F"
+            u"\U0001F300-\U0001F5FF"
+            u"\U0001F680-\U0001F6FF"
+            u"\U0001F1E0-\U0001F1FF"
+            "]+", flags=re.UNICODE)
+        self.multispace = re.compile(r'\s+')
+
+    def _domain_token(self, url):
+        try:
+            dom = re.sub(r'^https?://', '', url.lower()).split('/')[0].split('?')[0]
+            dom = re.sub('[^a-z0-9.-]', '', dom)
+            return f'URL_DOMAIN_{dom[:40]}' if dom else 'URL'
+        except Exception:
+            return 'URL'
+
+    def preprocess_for_transformer(self, text: str):
+        t = str(text)
+        urls = self.url_re.findall(t)
+        t = self.url_re.sub(' URL ', t)
+        for u in set(urls):
+            t = t.replace(u, self._domain_token(u))
+        t = self.mention_re.sub(' @user ', t)
+        t = self.hashtag_re.sub(lambda m: f' {m.group(1)} ', t)
+        t = self.emoji_re.sub(' EMOJI ', t)
+        t = t.lower()
+        t = self.multispace.sub(' ', t).strip()
+        return t
+
+# -------- HateXplain helpers ----------
+def _hash_annotator_set(ann_list):
+    if not isinstance(ann_list, list):
+        return 'nogroup'
+    names = []
+    for a in ann_list:
+        if isinstance(a, dict):
+            name = a.get('annotator', a.get('worker_id', a.get('id', 'na')))
+        else:
+            name = str(a)
+        names.append(str(name))
+    key = '|'.join(sorted(names))
+    return hashlib.md5(key.encode()).hexdigest()
+
+def _hx_majority_label(ann_list):
+    map_l = {'hatespeech': 'Hate', 'offensive': 'Offensive', 'normal': 'Normal'}
+    votes = []
+    if isinstance(ann_list, list):
+        for a in ann_list:
+            if isinstance(a, dict) and 'label' in a:
+                votes.append(map_l.get(str(a['label']).lower(), 'Normal'))
+    if not votes:
+        return 'Normal'
+    return Counter(votes).most_common(1)[0][0]
+
+def _hx_extract_aspects(ann_list):
+    t2a = {
+        'african': 'Race', 'asian': 'Race', 'black': 'Race', 'white': 'Race', 'latino': 'Race',
+        'islam': 'Religion', 'muslim': 'Religion', 'jewish': 'Religion', 'christian': 'Religion', 'hindu': 'Religion',
+        'women': 'Gender', 'men': 'Gender', 'female': 'Gender', 'male': 'Gender',
+        'trans': 'Gender', 'gay': 'Sexuality', 'lesbian': 'Sexuality', 'lgbt': 'Sexuality',
+        'other': 'Other', 'none': 'None'
+    }
+    acc = set()
+    if isinstance(ann_list, list):
+        for a in ann_list:
+            if isinstance(a, dict) and 'target' in a:
+                tg = a['target']
+                if isinstance(tg, list):
+                    for x in tg:
+                        acc.add(t2a.get(str(x).strip().casefold(), 'Unmapped'))
+                else:
+                    acc.add(t2a.get(str(tg).strip().casefold(), 'Unmapped'))
+    return sorted(acc) if acc else ['Missing']
+
+def _primary_aspect(aspects):
+    targets = [group for group in aspects if group not in {'None', 'Missing'}]
+    known = [group for group in targets if group != 'Unmapped']
+    if len(known) > 1:
+        return 'Multiple'
+    return (known or targets or aspects or ['Missing'])[0]
+
+def split_hatexplain(df, split_map_path='HateXplain/splits.json', seed=SEED):
+    if os.path.exists(split_map_path):
+        print("[INFO] Using official HateXplain split map.")
+        with open(split_map_path, 'r') as f:
+            smap = json.load(f)
+        tr_ids, va_ids, te_ids = set(smap['train']), set(smap['val']), set(smap['test'])
+        if (tr_ids & va_ids) or (tr_ids & te_ids) or (va_ids & te_ids):
+            raise ValueError('Official split IDs overlap')
+        if not (tr_ids | va_ids | te_ids) <= set(df['post_id']):
+            raise ValueError('Split IDs missing from dataset')
+        train_df = df[df['post_id'].isin(tr_ids)]
+        val_df   = df[df['post_id'].isin(va_ids)]
+        test_df  = df[df['post_id'].isin(te_ids)]
+        return train_df, val_df, test_df
+
+    raise FileNotFoundError(f"Required official split manifest missing: {split_map_path}")
+
+def process_hatexplain_dataset(dataset_json_path='HateXplain/dataset.json'):
+    print("\n=== PROCESSING HATEXPLAIN DATASET ===")
+    if not os.path.exists(dataset_json_path):
+        raise FileNotFoundError(f"Cannot find {dataset_json_path}")
+    raw = pd.read_json(dataset_json_path, typ='series')  # key: post_id
+    recs = []
+    for pid, row in raw.items():
+        recs.append({
+            'post_id'    : pid,
+            'post_tokens': row.get('post_tokens', []),
+            'annotators' : row.get('annotators', [])
+        })
+    df = pd.DataFrame(recs)
+    # Text & labels
+    df['Text'] = df['post_tokens'].apply(lambda toks: ' '.join(toks) if isinstance(toks, list) else str(toks))
+    df['Label'] = df['annotators'].apply(_hx_majority_label)
+    df['Aspects'] = df['annotators'].apply(_hx_extract_aspects)
+    df['Primary_Aspect'] = df['Aspects'].apply(_primary_aspect
+    pre = TransformerFriendlyPreprocessor()
+    df['model_text'] = df['Text'].apply(pre.preprocess_for_transformer)
+    df = enforce_labels(df)
+    train_df, val_df, test_df = split_hatexplain(df)
+    return train_df.reset_index(drop=True), val_df.reset_index(drop=True), test_df.reset_index(drop=True)
+
+
+def jaccard_chars(a, b):
+    A, B = set(str(a)), set(str(b))
+    return len(A & B) / len(A | B) if A and B else 0.0
+
+def jaccard_tokens(a, b):
+    A, B = set(str(a).split()), set(str(b).split())
+    return len(A & B) / len(A | B) if A and B else 0.0
+
+def drop_near_duplicates(df, text_col='model_text', thresh=0.98, mode="tokens", sample_pairs_path=None):
+    """
+    Conservative near-dup dropper.
+    - mode="tokens" is safer than chars post-normalization.
+    - Optionally writes a small sample CSV of removed pairs for audit.
+    """
+    simfun = jaccard_tokens if mode == "tokens" else jaccard_chars
+    df = df.copy()
+    df['_keep'] = True
+    seen = []
+    dropped_pairs = []
+
+    for i, t in enumerate(df[text_col]):
+        if not df.at[df.index[i], '_keep']:
+            continue
+        for j, s in seen:
+            sim = simfun(t, s)
+            if sim >= thresh:
+                df.at[df.index[i], '_keep'] = False
+                dropped_pairs.append((df.at[df.index[i], text_col], s, sim))
+                break
+        seen.append((df.index[i], t))
+
+    out = df[df['_keep']].drop(columns=['_keep'])
+    removed = len(df) - len(out)
+    print(f"[INFO] Removed {removed} near-duplicates (mode={mode}, thresh={thresh}).")
+
+    if sample_pairs_path and dropped_pairs:
+        import random
+        random.seed(SEED)
+        sample = random.sample(dropped_pairs, min(200, len(dropped_pairs)))
+        pd.DataFrame(sample, columns=['dropped_text','kept_text','similarity']).to_csv(sample_pairs_path, index=False)
+        print(f"[INFO] Wrote near-dup audit sample to {sample_pairs_path}")
+    return out
+
+# -------- Davidson ----------
+def process_davidson_dataset(file_path=''):
+    
+    print("\n=== PROCESSING DAVIDSON DATASET ===")
+    if not os.path.exists(file_path):
+        raise FileNotFoundError(f"Cannot find {file_path}")
+    df = pd.read_csv(file_path)
+
+    df['post_id'] = df.index.map(lambda i: f'davidson-{i}')
+
+   
+    df['Label'] = df['class'].map({0: 'Hate', 1: 'Offensive', 2: 'Normal'})
+    df.rename(columns={'tweet': 'Text'}, inplace=True)
+
+    
+    pre = TransformerFriendlyPreprocessor()
+    df['model_text'] = df['Text'].apply(pre.preprocess_for_transformer)
+    df = enforce_labels(df)
+
+    
+    before = len(df)
+    df = df.drop_duplicates(subset=['model_text'])
+    print(f"[INFO] Removed {before - len(df)} exact duplicates (standard).")
+
+   
+    tr_full, te = train_test_split(df, test_size=0.10, random_state=SEED, stratify=df['Label'])
+    tr, va = train_test_split(tr_full, test_size=0.10, random_state=SEED, stratify=tr_full['Label'])
+
+  
+    if DEDUP_NEAR_DAVIDSON:
+        if NEAR_DUP_SCOPE == "train_only":
+            tr_before = len(tr)
+            tr = drop_near_duplicates(
+                tr, text_col='model_text',
+                thresh=NEAR_DUP_THRESH, mode=NEAR_DUP_MODE,
+                sample_pairs_path=os.path.join(OUT_BASE, 'davidson_train_neardup_audit.csv')
+            )
+            print(f"[INFO] Train-only near-dup removal: {tr_before - len(tr)} dropped.")
+        elif NEAR_DUP_SCOPE == "global":
+            print("[WARN] Global near-dup removal is not recommended for comparability; skipping.")
+        else:
+            print(f"[WARN] Unknown NEAR_DUP_SCOPE={NEAR_DUP_SCOPE}; skipping near-dup.")
+
+    return tr.reset_index(drop=True), va.reset_index(drop=True), te.reset_index(drop=True)
+
+def build_combined_dataset(hx_tr, hx_va, hx_te, dv_tr, dv_va, dv_te):
+    print("\n=== BUILDING COMBINED DATASET ===")
+    hx_all = pd.concat([hx_tr, hx_va, hx_te], ignore_index=True)
+    dv_all = pd.concat([dv_tr, dv_va, dv_te], ignore_index=True)
+    hx_all['Source'] = 'HateXplain'
+    dv_all['Source'] = 'Davidson'
+    combined = pd.concat([hx_all, dv_all], ignore_index=True)
+    combined = enforce_labels(combined)
+    before = len(combined)
+    combined = combined.drop_duplicates(subset=['model_text']).reset_index(drop=True)
+    print(f"[INFO] Combined dataset size: {len(combined)} (removed {before - len(combined)} duplicates across sources)")
+    tr, temp = train_test_split(combined, test_size=0.30, random_state=SEED, stratify=combined['Label'])
+    va, te   = train_test_split(temp, test_size=0.50, random_state=SEED, stratify=temp['Label'])
+    os.makedirs(OUT_BASE, exist_ok=True)
+    tr.to_csv(os.path.join(OUT_BASE, 'combined_train.csv'), index=False)
+    va.to_csv(os.path.join(OUT_BASE, 'combined_val.csv'), index=False)
+    te.to_csv(os.path.join(OUT_BASE, 'combined_test.csv'), index=False)
+    print("[INFO] Combined dataset splits saved.")
+    return tr, va, te
+
+
+def write_data_card(hx_tr, hx_va, hx_te, dv_tr, dv_va, dv_te, cb_tr=None, cb_va=None, cb_te=None):
+    try:
+        import torch, transformers
+        env = {
+            'python': platform.python_version(),
+            'pytorch': torch.__version__,
+            'transformers': transformers.__version__,
+        }
+    except Exception:
+        env = {'python': platform.python_version()}
+
+    card = {
+        'created_at': datetime.utcnow().isoformat() + 'Z',
+        'seed': SEED,
+        'label_order': LABEL_ORDER,
+        'env': env,
+        'hatexplain': {
+            'train': len(hx_tr), 'val': len(hx_va), 'test': len(hx_te),
+            'label_dist_train': hx_tr['Label'].value_counts(normalize=True).to_dict(),
+        },
+        'davidson': {
+            'train': len(dv_tr), 'val': len(dv_va), 'test': len(dv_te),
+            'label_dist_train': dv_tr['Label'].value_counts(normalize=True).to_dict(),
+            'near_dup_policy': {
+                'enabled': DEDUP_NEAR_DAVIDSON,
+                'scope': NEAR_DUP_SCOPE,
+                'thresh': NEAR_DUP_THRESH,
+                'mode': NEAR_DUP_MODE
+            }
+        }
+    }
+    if cb_tr is not None:
+        card['combined'] = {
+            'train': len(cb_tr), 'val': len(cb_va), 'test': len(cb_te),
+            'label_dist_train': cb_tr['Label'].value_counts(normalize=True).to_dict(),
+            'sources_train': cb_tr['Source'].value_counts(normalize=True).to_dict() if 'Source' in cb_tr else {},
+        }
+    os.makedirs(OUT_BASE, exist_ok=True)
+    with open(os.path.join(OUT_BASE, 'DATA_CARD.json'), 'w') as f:
+        json.dump(card, f, indent=2)
+    print("[INFO] DATA_CARD.json written.")
+
+# -------- Reporting ----------
+def summarize_and_plot(prefix, tr, va, te, include_aspects=False):
+    _ensure_dirs()
+
+    # Save quick label distribution CSVs
+    dist = pd.DataFrame({
+        'train': tr['Label'].value_counts().reindex(LABEL_ORDER),
+        'val': va['Label'].value_counts().reindex(LABEL_ORDER),
+        'test': te['Label'].value_counts().reindex(LABEL_ORDER)
+    }).fillna(0).astype(int)
+    dist.to_csv(os.path.join(OUT_BASE, f'{prefix}_label_distribution.csv'))
+
+    # Label distribution bars
+    _plot_bar(tr['Label'].value_counts(), f'{prefix}: Train label distribution', f'{prefix}_train_labels')
+    _plot_bar(va['Label'].value_counts(), f'{prefix}: Val label distribution', f'{prefix}_val_labels')
+    _plot_bar(te['Label'].value_counts(), f'{prefix}: Test label distribution', f'{prefix}_test_labels')
+
+    # Token length histograms
+    _plot_hist(_add_len_col(tr)['token_len'], f'{prefix}: Train token length', f'{prefix}_train_tokenlen')
+    _plot_hist(_add_len_col(va)['token_len'], f'{prefix}: Val token length', f'{prefix}_val_tokenlen')
+    _plot_hist(_add_len_col(te)['token_len'], f'{prefix}: Test token length', f'{prefix}_test_tokenlen')
+
+    # Aspects plot
+    if include_aspects and 'Primary_Aspect' in tr.columns:
+        all_aspects = pd.concat([tr['Primary_Aspect'], va['Primary_Aspect'], te['Primary_Aspect']])
+        _plot_aspects(all_aspects, f'{prefix}: Primary aspect (all splits)', f'{prefix}_aspects')
+
+# -------- Main ----------
+def main():
+    _ensure_dirs()
+
+    # Process datasets
+    hx_tr, hx_va, hx_te = process_hatexplain_dataset('')
+    dv_tr, dv_va, dv_te = process_davidson_dataset('')
+
+    # Save CSV splits
+    hx_tr.to_csv(os.path.join(OUT_BASE, ''), index=False)
+    hx_va.to_csv(os.path.join(OUT_BASE, ''), index=False)
+    hx_te.to_csv(os.path.join(OUT_BASE, ''), index=False)
+
+    dv_tr.to_csv(os.path.join(OUT_BASE, ''), index=False)
+    dv_va.to_csv(os.path.join(OUT_BASE, ''), index=False)
+    dv_te.to_csv(os.path.join(OUT_BASE, ''), index=False)
+
+    # Plots & summaries
+    summarize_and_plot('hatexplain', hx_tr, hx_va, hx_te, include_aspects=True)   
+    summarize_and_plot('davidson',  dv_tr, dv_va, dv_te, include_aspects=False)
+
+    # Optional combined (toggle if needed)
+    # cb_tr, cb_va, cb_te = build_combined_dataset(hx_tr, hx_va, hx_te, dv_tr, dv_va, dv_te)
+    # summarize_and_plot('combined', cb_tr, cb_va, cb_te, include_aspects=False)
+
+    write_data_card(hx_tr, hx_va, hx_te, dv_tr, dv_va, dv_te)
+
+    print("\n=== DATA PREPARATION COMPLETE ===")
+    print(f"Artifacts saved in: {OUT_BASE}/ (CSVs, PNG/PDF figs, DATA_CARD.json)")
+    print(f"HateXplain: train={len(hx_tr)}, val={len(hx_va)}, test={len(hx_te)}")
+    print(f"Davidson  : train={len(dv_tr)}, val={len(dv_va)}, test={len(dv_te)}")
+    if DEDUP_NEAR_DAVIDSON:
+        print(f"[NOTE] Near-dup policy: scope={NEAR_DUP_SCOPE}, mode={NEAR_DUP_MODE}, thresh={NEAR_DUP_THRESH}")
+    else:
+        print("[NOTE] Near-dup removal for Davidson is DISABLED (exact-dedup only).")
+		
+	
+# Fairness-Contrastive Distillation (FCD) 
+
+# ===============================================================
+
+import os, gc, sys, random, warnings, math, time
+
+
+import numpy as np
+import pandas as pd
+import seaborn as sns
+import matplotlib as mpl
+import matplotlib.pyplot as plt
+
+from sklearn.preprocessing import LabelEncoder
+from sklearn.metrics import (
+    f1_score, accuracy_score, confusion_matrix, ConfusionMatrixDisplay, roc_curve
+)
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.data import DataLoader, Dataset
+from sklearn.utils.class_weight import compute_class_weight
+
+from transformers import (
+    AutoTokenizer, AutoModelForSequenceClassification,
+    get_linear_schedule_with_warmup
+)
+from tqdm.auto import tqdm
+
+# ---------------------- Globals ----------------------
+LABEL_ORDER = ['Hate','Offensive','Normal']
+N_CLASSES = len(LABEL_ORDER)
+POS_LABEL = 0
+device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+
+PNG_DPI = 600
+mpl.rcParams.update({
+    "savefig.bbox": "tight",
+    "axes.grid": True,
+    "grid.alpha": 0.25,
+    "axes.spines.top": False,
+    "axes.spines.right": False,
+})
+
+def set_seed(seed=42):
+    random.seed(seed); np.random.seed(seed)
+    torch.manual_seed(seed); torch.cuda.manual_seed_all(seed)
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
+
+# ---------------------- Dataset ----------------------
+class RAKDDataset(Dataset):
+    def __init__(self, df, tok, le, max_len):
+        self.le = le
+        self.labels = le.transform(df['Label'].astype(str))
+        enc = tok(df['model_text'].astype(str).tolist(),
+                  truncation=True, padding="max_length", max_length=max_len)
+        self.ids = [torch.tensor(x, dtype=torch.long) for x in enc['input_ids']]
+        self.attn = [torch.tensor(x, dtype=torch.long) for x in enc['attention_mask']]
+        self.grp = df.get('Primary_Aspect', pd.Series(['None']*len(df))).astype(str).tolist()
+
+    def __len__(self): return len(self.labels)
+
+    def __getitem__(self, i):
+        return {
+            'input_ids': self.ids[i],
+            'attention_mask': self.attn[i],
+            'labels': torch.tensor(int(self.labels[i]), dtype=torch.long),
+            'subgroup': self.grp[i]
+        }
+
+def collate(batch):
+    return {
+        'input_ids': torch.stack([b['input_ids'] for b in batch], dim=0).to(dtype=torch.long),
+        'attention_mask': torch.stack([b['attention_mask'] for b in batch], dim=0).to(dtype=torch.long),
+        'labels': torch.stack([b['labels'] for b in batch], dim=0).to(dtype=torch.long),
+        'subgroup': [b['subgroup'] for b in batch]
+    }
+
+def _worker_init(worker_id):
+    seed = 42 + worker_id
+    random.seed(seed); np.random.seed(seed)
+
+def mk_loader(df, shuffle, tok, le, max_len, bs, gen=None):
+    in_notebook = ("ipykernel" in sys.modules) or ("JPY_PARENT_PID" in os.environ)
+    num_workers = 0 if in_notebook else 2
+    persistent = (num_workers > 0) and shuffle
+    return DataLoader(
+        RAKDDataset(df, tok, le, max_len),
+        batch_size=bs,
+        shuffle=shuffle,
+        collate_fn=collate,
+        pin_memory=True,
+        num_workers=num_workers,
+        persistent_workers=persistent,
+        drop_last=False,
+        generator=gen,
+        worker_init_fn=_worker_init if num_workers > 0 else None
+    )
+
+# ---------------------- Loss & Metrics ----------------------
+class FocalLoss(nn.Module):
+    def __init__(self, alpha=None, gamma=2.0):
+        super().__init__()
+        self.alpha = alpha
+        self.gamma = gamma
+        self.ce = nn.CrossEntropyLoss(reduction='none')
+    def forward(self, logits, targets):
+        targets = targets.long()
+        ce = self.ce(logits, targets)
+        pt = torch.exp(-ce)
+        loss = (1 - pt)**self.gamma * ce
+        if self.alpha is not None:
+            loss = loss * self.alpha[targets]
+        return loss.mean()
+
+def class_weights(loader):
+    labels = loader.dataset.labels
+    weights = compute_class_weight('balanced', classes=np.arange(N_CLASSES), y=labels)
+    return torch.tensor(weights, dtype=torch.float32, device=device)
+
+def kd_loss(sl, tl, T=3.0):
+    return F.kl_div(F.log_softmax(sl/T, dim=-1),
+                    F.softmax(tl/T, dim=-1), reduction='batchmean') * (T*T)
+
+def cosine_tau(ep, total_ep, tau_start=0.5, tau_end=0.2):
+    cos = 0.5 * (1 + math.cos(math.pi * ep / max(total_ep-1, 1)))
+    return tau_end + (tau_start - tau_end) * cos
+
+def contrastive_fcd(s, t, y, g, tau=0.2, group_weight=True):
+    # s,t: [B, d]; InfoNCE with weighted negatives
+    s = F.normalize(s.float(), dim=-1)
+    t = F.normalize(t.float(), dim=-1)
+    sim = (s @ t.T) / tau
+    B = s.size(0)
+    target = torch.arange(B, device=s.device)
+
+    y_same = (y.view(-1,1) == y.view(1,-1)).float()
+    g_same = (g.view(-1,1) == g.view(1,-1)).float()
+    neg_w = 1 + (1 - y_same) + group_weight * (1 - g_same)
+    neg_w.fill_diagonal_(1.0)
+
+    return F.cross_entropy(sim.float() + neg_w.log(), target)
+
+
+def batch_fairness_calibration(logits, groups, pos=POS_LABEL):
+    uniq = sorted(set(groups) & PRIMARY_GROUPS)
+    idxs = {g: [i for i, gg in enumerate(groups) if gg == g] for g in uniq}
+    P = torch.softmax(logits.float(), dim=-1)[:, pos]
+    means = [P[idxs[g]].mean() for g in uniq if len(idxs[g]) > 0]
+    if len(means) <= 1: return logits.new_tensor(0.0)
+    return torch.stack(means).var(unbiased=False)
+
+# ---------------------- tqdm helper ----------------------
+def _tqdm(iterable, desc):
+    return tqdm(iterable, desc=desc, leave=False, dynamic_ncols=True, mininterval=1.0, smoothing=0.0, disable=False)
+
+
+def _ece_binary(y_true, p_pos, n_bins=15):
+    y_true = np.asarray(y_true).astype(int)
+    p_pos = np.asarray(p_pos).astype(float)
+    bins = np.linspace(0.0, 1.0, n_bins+1)
+    ece = 0.0
+    for i in range(n_bins):
+        lo, hi = bins[i], bins[i+1]
+        m = (p_pos >= lo) & (p_pos < hi) if i < n_bins-1 else (p_pos >= lo) & (p_pos <= hi)
+        if not np.any(m): 
+            continue
+        conf = p_pos[m].mean()
+        acc  = (y_true[m] == 1).mean()
+        ece += (m.mean()) * abs(conf - acc)
+    return float(ece)
+
+def _brier_binary(y_true, p_pos):
+    y_true = np.asarray(y_true).astype(int)
+    p_pos  = np.asarray(p_pos).astype(float)
+    return float(np.mean((p_pos - y_true)**2))
+
+@torch.no_grad()
+def evaluate(model, loader, ds, name, outdir, *, lite=False):
+    model.eval()
+    labels, predictions, scores = [], [], []
+    for batch in loader:
+        logits = model(batch['input_ids'].to(device),
+                       attention_mask=batch['attention_mask'].to(device)).logits.float()
+        labels.extend(batch['labels'].tolist())
+        predictions.extend(logits.argmax(dim=1).cpu().tolist())
+        if not lite:
+            scores.extend(logits.softmax(dim=1).cpu().tolist())
+    result = {'f1': f1_score(labels, predictions, average='weighted', zero_division=0)}
+    if not lite:
+        result.update(label=labels, prediction=predictions, probabilities=scores)
+    return result
+
+MAX_NORM = 1.0
+WARMUP_FRAC = 0.06
+
+def _build_scheduler(optimizer, steps_per_epoch, epochs):
+    total_steps = steps_per_epoch * epochs
+    warmup_steps = max(1, int(WARMUP_FRAC * total_steps))
+    return get_linear_schedule_with_warmup(optimizer, num_warmup_steps=warmup_steps, num_training_steps=total_steps)
+
+def _steps_per_epoch(loader, accum_steps):
+    import math
+    return math.ceil(len(loader) / accum_steps)
+
+def _epoch_heartbeat(prefix, ep, epochs, steps):
+    print(f"[{prefix}] Epoch {ep}/{epochs} — steps={steps}", flush=True)
+
+def train_teacher(model, Ltr, Lva, epochs, lr, cw, accum_steps, run_dir):
+    opt = torch.optim.AdamW(model.parameters(), lr=lr)
+    fl = FocalLoss(alpha=cw)
+    scaler = torch.cuda.amp.GradScaler(enabled=(device.type == "cuda"))
+    sched = _build_scheduler(opt, _steps_per_epoch(Ltr, accum_steps), epochs)
+    best = -1.0; wait = 0
+    for ep in range(1, epochs+1):
+        model.train(); opt.zero_grad(set_to_none=True)
+        _epoch_heartbeat("Teacher", ep, epochs, len(Ltr))
+        pbar = _tqdm(Ltr, desc=f"Teacher {ep}/{epochs}")
+        for i, b in enumerate(pbar, 1):
+            ids = b['input_ids'].to(device, dtype=torch.long, non_blocking=True)
+            att = b['attention_mask'].to(device, dtype=torch.long, non_blocking=True)
+            y = b['labels'].to(device, dtype=torch.long, non_blocking=True)
+            with torch.cuda.amp.autocast(enabled=(device.type == "cuda")):
+                logits = model(ids, attention_mask=att).logits
+                loss = fl(logits, y) / min(accum_steps, len(Ltr) - ((i - 1) // accum_steps) * accum_steps)
+            scaler.scale(loss).backward()
+            if i % accum_steps == 0 or i == len(Ltr):
+                scaler.unscale_(opt)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), MAX_NORM)
+                scaler.step(opt); scaler.update()
+                sched.step()
+                opt.zero_grad(set_to_none=True)
+            if i % max(1, len(Ltr)//10) == 0:
+                pbar.set_postfix_str(f"loss={loss.item():.4f}")
+
+        print(f"[Teacher] validate…", flush=True)
+        val_f1 = evaluate(model, Lva, "val", "teacher", run_dir, lite=True)['f1']
+        print(f"[Teacher] Epoch {ep}: val_f1={val_f1:.4f}", flush=True)
+        if val_f1 > best:
+            best = val_f1; wait = 0
+            torch.save(model.state_dict(), os.path.join(run_dir, "teacher.pt"))
+        else:
+            wait += 1
+            if wait >= 3:
+                print("[Teacher] early stop", flush=True); break
+        gc.collect(); torch.cuda.empty_cache()
+    model.load_state_dict(torch.load(os.path.join(run_dir, "teacher.pt"), map_location=device))
+    return model
+
+def train_student_fcd(tch, stu, Ltr, Lva, epochs, lr, accum_steps, T, alpha, beta, gamma, tau_end, cw, run_dir, *, group_weight=True, adversarial=0.0):
+    tch.eval()
+    head = nn.Linear(stu.config.dim, len(PRIMARY_GROUPS)).to(device) if adversarial else None
+    params = list(stu.parameters()) + (list(head.parameters()) if head is not None else [])
+    opt = torch.optim.AdamW(params, lr=lr)
+    group_ids = {group: idx for idx, group in enumerate(sorted(PRIMARY_GROUPS))}
+    diagnostics = Counter()
+    if device.type == 'cuda':
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
+    start = time.perf_counter()
+    ce = FocalLoss(alpha=cw)
+    scaler = torch.cuda.amp.GradScaler(enabled=(device.type == "cuda"))
+    sched = _build_scheduler(opt, _steps_per_epoch(Ltr, accum_steps), epochs)
+    best = -1.0; wait = 0
+    for ep in range(1, epochs+1):
+        stu.train(); opt.zero_grad(set_to_none=True)
+        tau = cosine_tau(ep-1, epochs, tau_start=0.5, tau_end=tau_end)
+        _epoch_heartbeat("Student", ep, epochs, len(Ltr))
+        print(f"[Student] τ={tau:.3f}", flush=True)
+
+        pbar = _tqdm(Ltr, desc=f"Student {ep}/{epochs} (τ={tau:.3f})")
+        for i, b in enumerate(pbar, 1):
+            ids = b['input_ids'].to(device, dtype=torch.long, non_blocking=True)
+            att = b['attention_mask'].to(device, dtype=torch.long, non_blocking=True)
+            y = b['labels'].to(device, dtype=torch.long, non_blocking=True)
+            groups = b['subgroup']
+
+            with torch.no_grad():
+                t_out = tch(ids, attention_mask=att, output_hidden_states=beta > 0)
+                t_logits = t_out.logits
+                t_rep = t_out.hidden_states[-1][:,0,:] if beta else None
+
+            with torch.cuda.amp.autocast(enabled=(device.type == "cuda")):
+                s_out = stu(ids, attention_mask=att, output_hidden_states=bool(beta or adversarial))
+                s_logits = s_out.logits
+                s_rep = s_out.hidden_states[-1][:,0,:] if beta or adversarial else None
+
+                gmap = {gg:i for i, gg in enumerate(sorted(set(groups)))}
+                g_idx = torch.tensor([gmap[gg] for gg in groups], device=ids.device, dtype=torch.long)
+
+                L_ce = ce(s_logits, y)
+                L_kd = kd_loss(s_logits, t_logits, T=T)
+                L_ctr = contrastive_fcd(s_rep, t_rep, y, g_idx, tau=tau, group_weight=group_weight) if beta>0 else s_logits.new_tensor(0.0)
+                L_fair = batch_fairness_calibration(s_logits, groups, pos=POS_LABEL) if gamma>0 else s_logits.new_tensor(0.0)
+
+                L_adv = s_logits.new_tensor(0.0)
+                if head is not None:
+                    eligible = [j for j, group in enumerate(groups) if group in group_ids]
+                    if eligible:
+                        rep = s_rep[eligible]
+                        reversed_rep = rep.detach() - adversarial * (rep - rep.detach())
+                        targets = torch.tensor([group_ids[groups[j]] for j in eligible], device=device)
+                        L_adv = F.cross_entropy(head(reversed_rep), targets)
+                if gamma:
+                    coverage = Counter(group for group in groups if group in PRIMARY_GROUPS)
+                    diagnostics['batches'] += 1
+                    diagnostics['active_batches'] += len(coverage) >= 2
+                    for group, count in coverage.items():
+                        diagnostics[f'{group}:present'] += 1
+                        diagnostics[f'{group}:singleton'] += count == 1
+                        diagnostics[f'{group}:active'] += len(coverage) >= 2
+                loss = (L_adv + (1 - alpha) * L_ce + alpha * L_kd + beta * L_ctr + gamma * L_fair) / min(accum_steps, len(Ltr) - ((i - 1) // accum_steps) * accum_steps)
+
+            scaler.scale(loss).backward()
+            if i % accum_steps == 0 or i == len(Ltr):
+                scaler.unscale_(opt)
+                torch.nn.utils.clip_grad_norm_(params, MAX_NORM)
+                scaler.step(opt); scaler.update()
+                sched.step()
+                opt.zero_grad(set_to_none=True)
+            if i % max(1, len(Ltr)//10) == 0:
+                pbar.set_postfix_str(f"loss={loss.item():.4f}")
+
+        print(f"[Student] validate…", flush=True)
+        val = evaluate(stu, Lva, "val", "student", run_dir, lite=True)['f1']
+        print(f"[Student] Epoch {ep}: val_f1={val:.4f}", flush=True)
+        if val > best:
+            best = val; wait = 0
+            torch.save(stu.state_dict(), os.path.join(run_dir, "student.pt"))
+        else:
+            wait += 1
+            if wait >= 2:
+                print("[Student] early stop", flush=True)
+                break
+        gc.collect(); torch.cuda.empty_cache()
+
+    if device.type == 'cuda':
+        torch.cuda.synchronize()
+    timing = dict(seconds=time.perf_counter() - start, epochs=ep, validation_f1=best,
+                  peak_gpu_mib=torch.cuda.max_memory_allocated() / 2**20
+                  if device.type == 'cuda' else None)
+    timing['seconds_per_epoch'] = timing['seconds'] / ep
+    stu.load_state_dict(torch.load(os.path.join(run_dir, "student.pt"), map_location=device))
+    return stu, timing, dict(diagnostics)
+	
+	from pathlib import Path
+from scipy.optimize import minimize_scalar
+from scipy.special import softmax
+
+SEEDS = (42, 123, 2026)
+PRIMARY_GROUPS = {'Gender', 'Race', 'Religion', 'Sexuality', 'Other'}
+RESULT_ROOT = Path('fcd_revision2_results')
+METHODS = {
+    'kd': (0, 0, False, 0),
+    'penalty_only': (0, .1, False, 0),
+    'contrastive_only': (.25, 0, True, 0),
+    'full_fcd': (.25, .1, True, 0),
+    'full_no_group_weight': (.25, .1, False, 0),
+    'adversarial_kd': (0, 0, False, .1),
+    'label_contrastive': (.25, 0, False, 0),
+}
+
+def prediction_frame(frame, result):
+    out = frame[['post_id', 'Primary_Aspect']].copy()
+    out['label'] = result['label']
+    out['prediction'] = result['prediction']
+    out[['p_hate', 'p_normal', 'p_offensive']] = np.asarray(result['probabilities'])
+    return out
+
+def temperature_fit(result):
+    logp = np.log(np.maximum(result['probabilities'], 1e-30))
+    labels = np.asarray(result['label'])
+    def loss(t):
+        probs = softmax(logp / t, axis=1)
+        return -np.log(np.maximum(probs[np.arange(len(labels)), labels], 1e-30)).mean()
+    return float(minimize_scalar(loss, bounds=(.05, 20), method='bounded').x)
+
+def load_uploaded_splits(data_dir=None):
+    import ast
+
+    names = [f'{dataset}_{split}.csv' for dataset in ('hatexplain', 'davidson')
+             for split in ('train', 'val', 'test')]
+    folders = ([Path(data_dir).expanduser()] if data_dir is not None
+               else [Path('Preprocessed'), Path('.'), Path('upload')])
+    root = next((folder for folder in folders if all((folder / f).is_file() for f in names)), None)
+    if root is None:
+        checked = [
+            f"{folder.resolve()}: missing " + ", ".join(f for f in names if not (folder / f).is_file())
+            for folder in folders
+        ]
+        raise FileNotFoundError("Set DATA_DIR to the folder containing all six split CSVs. Checked:\n"
+                                + "\n".join(checked))
+
+    datasets = {}
+    for dataset in ('hatexplain', 'davidson'):
+        frames = {}
+        for split in ('train', 'val', 'test'):
+            path = root / f'{dataset}_{split}.csv'
+            frame = pd.read_csv(path, dtype=str, keep_default_na=False)
+            if dataset == 'hatexplain':
+                frame['Primary_Aspect'] = frame['annotators'].map(
+                    lambda value: _primary_aspect(_hx_extract_aspects(ast.literal_eval(value))))
+            else:
+                frame['post_id'] = 'davidson-' + frame['Unnamed: 0']
+                frame['Primary_Aspect'] = 'Unavailable'
+            if frame.empty or (frame.post_id.str.strip() == '').any():
+                raise ValueError(f'Empty split or missing example ID: {path}')
+            if not set(frame.Label) <= set(LABEL_ORDER):
+                raise ValueError(f'Unexpected class labels in {path}')
+            frames[split] = frame
+        if pd.concat([frame.post_id for frame in frames.values()]).duplicated().any():
+            raise ValueError(f'Duplicate example IDs across the supplied {dataset} splits')
+        for left, right in [('train', 'val'), ('train', 'test'), ('val', 'test')]:
+            overlap = (set(frames[left].model_text) & set(frames[right].model_text)) - {''}
+            if overlap:
+                print(f'{dataset}: {len(overlap)} distinct model texts overlap between {left} and {right}; review before interpreting results.')
+        datasets[dataset] = frames
+    print(f'Validated six split CSVs in {root.resolve()}')
+    return datasets
+
+def run_revision(datasets):
+    RESULT_ROOT.mkdir(exist_ok=True)
+    le = LabelEncoder().fit(LABEL_ORDER)
+    assert list(le.classes_) == ['Hate', 'Normal', 'Offensive']
+    tok = AutoTokenizer.from_pretrained('bert-base-uncased')
+    protocol = dict(split_source="uploaded CSVs; official membership unverified", seeds=SEEDS, methods=METHODS, primary_groups=sorted(PRIMARY_GROUPS),
+                    epochs=8, micro_batch=8, accumulation=4, max_length=128,
+                    teacher='bert-base-uncased', student='distilbert-base-uncased',
+                    torch_version=str(torch.__version__), device=str(device),
+                    gpu=torch.cuda.get_device_name() if device.type == 'cuda' else None)
+    (RESULT_ROOT / 'protocol.json').write_text(json.dumps(protocol, indent=2))
+    for dataset in ('hatexplain', 'davidson'):
+        frames = datasets[dataset]
+        manifest = pd.concat([frame[['post_id', 'Primary_Aspect', 'Label']].assign(split=split)
+                              for split, frame in frames.items()], ignore_index=True)
+        if manifest.post_id.duplicated().any():
+            raise ValueError(f'Split overlap in {dataset}')
+        manifest.to_csv(RESULT_ROOT / f'{dataset}_split_ids.csv', index=False)
+        manifest.groupby(['split', 'Primary_Aspect', 'Label']).size().rename('count').to_csv(
+            RESULT_ROOT / f'{dataset}_group_support.csv')
+        if dataset == 'hatexplain':
+            import ast
+            raw_targets = Counter()
+            for value in pd.concat([frame.annotators for frame in frames.values()]):
+                for annotation in ast.literal_eval(value):
+                    targets = annotation.get('target', [])
+                    for target in targets if isinstance(targets, list) else [targets]:
+                        raw_targets[str(target)] += 1
+            pd.Series(raw_targets, name='annotation_count').sort_index().to_csv(
+                RESULT_ROOT / 'hatexplain_raw_target_audit.csv')
+        def loader(split, seed):
+            return mk_loader(frames[split], split == 'train', tok, le, 128, 8,
+                             gen=torch.Generator().manual_seed(seed))
+
+        names = (tuple(name for name in METHODS if name != 'label_contrastive')
+                 if dataset == 'hatexplain' else ('kd', 'label_contrastive'))
+        for seed in SEEDS:
+            root = RESULT_ROOT / dataset / str(seed)
+            root.mkdir(parents=True, exist_ok=True)
+            set_seed(seed)
+            tr, va, te = (loader(split, seed) for split in ('train', 'val', 'test'))
+            cw = class_weights(tr)
+            teacher = AutoModelForSequenceClassification.from_pretrained(
+                'bert-base-uncased', num_labels=N_CLASSES).to(device)
+            teacher = train_teacher(teacher, tr, va, 8, 2e-5, cw, 4, root)
+            timing_rows = []
+            for name in names:
+                beta, gamma, group_weight, adversarial = METHODS[name]
+                path = root / name
+                path.mkdir(exist_ok=True)
+                set_seed(seed)
+                student = AutoModelForSequenceClassification.from_pretrained(
+                    'distilbert-base-uncased', num_labels=N_CLASSES).to(device)
+                student, timing, coverage = train_student_fcd(
+                    teacher, student, loader('train', seed), va, 8, 3e-5, 4, 3, .5,
+                    beta, gamma, .2, cw, path, group_weight=group_weight,
+                    adversarial=adversarial)
+                timing_rows.append(dict(method=name, **timing))
+                (path / 'batch_coverage.json').write_text(json.dumps(coverage, indent=2))
+                if dataset == 'hatexplain' and name == 'kd':
+                    temp = temperature_fit(evaluate(student, va, dataset, name, path))
+                    (root / 'kd_temperature.json').write_text(json.dumps({'temperature': temp}))
+                del student
+            pd.DataFrame(timing_rows).to_csv(root / 'training_cost.csv', index=False)
+
+            # The configurations and checkpoints are fixed before accessing the test labels.
+            prediction_frame(frames['test'], evaluate(teacher, te, dataset, 'teacher', root)).to_csv(
+                root / 'teacher.csv', index=False)
+            del teacher
+            for name in names:
+                student = AutoModelForSequenceClassification.from_pretrained(
+                    'distilbert-base-uncased', num_labels=N_CLASSES).to(device)
+                student.load_state_dict(torch.load(root / name / 'student.pt', map_location=device))
+                result = evaluate(student, te, dataset, name, root)
+                pred = prediction_frame(frames['test'], result)
+                pred.to_csv(root / f'{name}.csv', index=False)
+                if dataset == 'hatexplain' and name == 'kd':
+                    temp = json.loads((root / 'kd_temperature.json').read_text())['temperature']
+                    cols = ['p_hate', 'p_normal', 'p_offensive']
+                    pred[cols] = softmax(np.log(np.maximum(pred[cols].to_numpy(), 1e-30)) / temp, axis=1)
+                    pred.to_csv(root / 'kd_temperature.csv', index=False)
+                del student
+
+				
+				
+				
+				GAP_METRICS = ['accuracy', 'weighted_f1', 'tpr', 'fpr', 'ece', 'brier']
+
+def metrics(y, pred, p):
+    positive = y == POS_LABEL
+    assigned = pred == POS_LABEL
+    cm = np.bincount(y * N_CLASSES + pred, minlength=N_CLASSES**2).reshape(N_CLASSES, N_CLASSES)
+    support = cm.sum(axis=1)
+    denom = support + cm.sum(axis=0)
+    f1 = np.divide(2 * cm.diagonal(), denom, out=np.zeros(N_CLASSES), where=denom != 0)
+    bins = np.minimum((p * 15).astype(int), 14)
+    ece = np.abs(np.bincount(bins, weights=p - positive, minlength=15)).sum() / len(y)
+    return dict(accuracy=np.mean(y == pred), weighted_f1=np.dot(f1, support) / len(y),
+                macro_f1=f1.mean(), tpr=assigned[positive].mean() if positive.any() else np.nan,
+                fpr=assigned[~positive].mean() if (~positive).any() else np.nan,
+                ece=ece, brier=np.mean((p - positive)**2), count=len(y),
+                positives=int(positive.sum()), negatives=int((~positive).sum()))
+
+def summaries(y, pred, p, groups, eligible):
+    rows = {g: metrics(y[groups == g], pred[groups == g], p[groups == g])
+            for g in sorted(set(groups))} if eligible else {}
+    gaps = {}
+    for metric in GAP_METRICS:
+        values = [row[metric] for group, row in rows.items()
+                  if group in eligible and np.isfinite(row[metric])]
+        gaps[f'{metric}_gap'] = np.ptp(values) if len(values) >= 2 else np.nan
+        if eligible:
+            sensitivity = values + ([rows['None'][metric]] if 'None' in rows
+                                     and np.isfinite(rows['None'][metric]) else [])
+            gaps[f'{metric}_gap_with_none'] = np.ptp(sensitivity) if len(sensitivity) >= 2 else np.nan
+    overall = metrics(y, pred, p)
+    return {**overall, **gaps}, rows
+
+def bh_adjust(values):
+    values = np.asarray(values, dtype=float)
+    adjusted = np.full(len(values), np.nan)
+    ordered = np.flatnonzero(np.isfinite(values))
+    ordered = ordered[np.argsort(values[ordered])]
+    if len(ordered):
+        ranked = values[ordered] * len(ordered) / np.arange(1, len(ordered) + 1)
+        adjusted[ordered] = np.minimum(1, np.minimum.accumulate(ranked[::-1])[::-1])
+    return adjusted
+
+def paired_analysis(y, groups, baseline, method, eligible, n_resamples=2000):
+    rng = np.random.default_rng(784)
+    keys = ['weighted_f1', 'macro_f1', 'accuracy']
+    if eligible:
+        keys += [f'{metric}_gap' for metric in GAP_METRICS]
+        keys += [f'{metric}_gap_with_none' for metric in GAP_METRICS]
+        if 'Other' in groups:
+            keys.append('other_weighted_f1')
+    strata = [np.flatnonzero((groups == g) & (y == c))
+              for g, c in sorted(set(zip(groups, y)))]
+
+    def differences(idx, swap=None):
+        deltas = []
+        for a, b in zip(baseline, method):
+            left, right = a[idx], b[idx]
+            if swap is not None:
+                left, right = np.where(swap[:, None], right, left), np.where(swap[:, None], left, right)
+            def values(array):
+                totals, rows = summaries(y[idx], array[:, 0].astype(int), array[:, 1],
+                                         groups[idx], eligible)
+                if 'other_weighted_f1' in keys:
+                    totals['other_weighted_f1'] = rows['Other']['weighted_f1']
+                return np.array([totals[key] for key in keys])
+            deltas.append(values(right) - values(left))
+        return np.mean(deltas, axis=0)
+
+    all_idx = np.arange(len(y))
+    observed = differences(all_idx)
+    boot = np.empty((n_resamples, len(keys)))
+    exceed = np.zeros(len(keys), dtype=int)
+    for i in range(n_resamples):
+        idx = np.concatenate([rng.choice(s, len(s), replace=True) for s in strata])
+        boot[i] = differences(idx)
+        null = differences(all_idx, rng.random(len(y)) < .5)
+        exceed += np.abs(null) >= np.abs(observed)
+    lo, hi = np.percentile(boot, [2.5, 97.5], axis=0)
+    p = np.where(np.isfinite(observed), (exceed + 1) / (n_resamples + 1), np.nan)
+    return pd.DataFrame(dict(metric=keys, delta=observed, ci95_low=lo, ci95_high=hi, p_raw=p))
+
+def analyze_revision(n_resamples=2000, *, results_dir=RESULT_ROOT,
+                     datasets=('hatexplain', 'davidson'), exclude_hatexplain_ids=()):
+    results_dir = Path(results_dir)
+    excluded = set(map(str, exclude_hatexplain_ids))
+    report_dir = results_dir / (
+        ('overlap_sensitivity_' if excluded else 'verified_') + '_'.join(datasets))
+    report_dir.mkdir(parents=True, exist_ok=True)
+    per_seed, per_group, tests, costs = [], [], [], []
+    for dataset in datasets:
+        eligible = PRIMARY_GROUPS if dataset == 'hatexplain' else set()
+        names = (['teacher', 'kd', 'penalty_only', 'contrastive_only', 'full_fcd',
+                  'full_no_group_weight', 'adversarial_kd', 'kd_temperature'] if eligible
+                 else ['teacher', 'kd', 'label_contrastive'])
+        predictions = {name: [] for name in names}
+        reference = None
+        for seed in SEEDS:
+            root = results_dir / dataset / str(seed)
+            costs.append(pd.read_csv(root / '').assign(dataset=dataset, seed=seed))
+            for name in names:
+                frame = pd.read_csv(root / f'{name}.csv', dtype={'post_id': str}, keep_default_na=False)
+                frame = frame.sort_values('post_id').reset_index(drop=True)
+                if frame.post_id.duplicated().any():
+                    raise ValueError(f'Duplicate prediction IDs: {dataset}/{seed}/{name}')
+                if dataset == 'hatexplain' and excluded:
+                    if not excluded <= set(frame.post_id):
+                        raise ValueError('Excluded IDs are missing from predictions')
+                    frame = frame.loc[~frame.post_id.isin(excluded)].reset_index(drop=True)
+                index = frame[['post_id', 'label', 'Primary_Aspect']]
+                if reference is None:
+                    reference = index
+                if not reference.equals(index):
+                    raise ValueError(f'Prediction IDs, labels or groups differ: {dataset}/{seed}/{name}')
+                y, groups = frame.label.to_numpy(), frame.Primary_Aspect.to_numpy()
+                pred, p = frame.prediction.to_numpy(), frame.p_hate.to_numpy()
+                probabilities = frame[['p_hate', 'p_normal', 'p_offensive']].to_numpy()
+                if (not np.isin(y, range(N_CLASSES)).all()
+                        or not np.isin(pred, range(N_CLASSES)).all()
+                        or not np.isfinite(probabilities).all()
+                        or np.any((probabilities < 0) | (probabilities > 1))
+                        or not np.allclose(probabilities.sum(axis=1), 1, atol=1e-6)):
+                    raise ValueError(f'Invalid probabilities: {dataset}/{seed}/{name}')
+                predictions[name].append(np.column_stack((pred, p)))
+                result, rows = summaries(y, pred, p, groups, eligible)
+                metadata = dict(dataset=dataset, method=name, seed=seed)
+                per_seed.append(dict(**metadata, **result))
+                per_group.extend(dict(**metadata, group=g, **row) for g, row in rows.items())
+        contrasts = ([('kd', name) for name in names if name not in {'kd', 'teacher'}] +
+                     [('adversarial_kd', 'full_fcd'), ('full_no_group_weight', 'full_fcd')]
+                     if eligible else [('kd', 'label_contrastive')])
+        for base, method in contrasts:
+            result = paired_analysis(y, groups, predictions[base], predictions[method],
+                                     eligible, n_resamples)
+            tests.append(result.assign(dataset=dataset, reference=base, method=method))
+
+    results = pd.DataFrame(per_seed)
+    results.to_csv(report_dir / 'per_seed_metrics.csv', index=False)
+    results.drop(columns='seed').groupby(['dataset', 'method']).agg(['mean', 'std']).to_csv(
+        report_dir / 'aggregate_metrics.csv')
+    group_report = pd.DataFrame(per_group)
+    if not group_report.empty:
+        group_report['in_primary_group_set'] = group_report['group'].isin(PRIMARY_GROUPS)
+        group_report['in_none_sensitivity_group_set'] = group_report['group'].isin(
+            PRIMARY_GROUPS | {'None'})
+    group_report.to_csv(report_dir / 'per_group_metrics.csv', index=False)
+    timing = pd.concat(costs, ignore_index=True)
+    timing.to_csv(report_dir / 'training_cost.csv', index=False)
+    timing.groupby(['dataset', 'method'])[['seconds', 'seconds_per_epoch', 'epochs',
+                                           'peak_gpu_mib']].agg(['mean', 'std']).to_csv(
+        report_dir / 'training_cost_summary.csv')
+    comparisons = pd.concat(tests, ignore_index=True)
+    family = comparisons.metric.isin([f'{metric}_gap' for metric in GAP_METRICS])
+    comparisons.loc[family, 'p_bh_primary_gaps'] = bh_adjust(comparisons.loc[family, 'p_raw'])
+    comparisons.to_csv(report_dir / 'paired_comparisons.csv', index=False)
+    if excluded:
+        (report_dir / 'excluded_hatexplain_ids.json').write_text(json.dumps(sorted(excluded)))
+    print(f'Analysis written to {report_dir.resolve()}')
+    return report_dir
